@@ -576,7 +576,7 @@ append_nodes_from_provider_file() {
   [ "$add_count" != "0" ] || die "没有可添加的节点"
   "$yq" eval-all -i 'select(fileIndex == 0).proxies += (select(fileIndex == 1).proxies // []) | select(fileIndex == 0)' "$NODES_FILE" "$source_file"
   ok "已添加 $add_count 个节点"
-  generate_config
+  generate_config_and_reload
 }
 
 add_nodes_interactive() {
@@ -642,7 +642,7 @@ remove_node_interactive() {
   [ "$zero" -ge 0 ] && [ "$zero" -lt "$count" ] || die "序号超出范围"
   IDX="$zero" "$yq" eval -i 'del(.proxies[(strenv(IDX) | tonumber)])' "$NODES_FILE"
   ok "节点已删除"
-  generate_config
+  generate_config_and_reload
 }
 
 clear_nodes_interactive() {
@@ -656,7 +656,7 @@ clear_nodes_interactive() {
   }
   printf 'proxies: []\n' > "$NODES_FILE"
   ok "节点已清空"
-  generate_config
+  generate_config_and_reload
 }
 
 set_nodes_dialer_proxy_interactive() {
@@ -673,7 +673,7 @@ set_nodes_dialer_proxy_interactive() {
     warn "暂无节点，无法选择第一跳；已清除 dialer-proxy"
     DIALER_PROXY=""
     save_settings
-    generate_config
+    generate_config_and_reload
     return
   fi
   printf '请输入节点序号 [0-%s]：' "$count"
@@ -696,7 +696,7 @@ set_nodes_dialer_proxy_interactive() {
     printf '第一跳节点：%s\n' "$DIALER_PROXY"
     printf '将生成到：proxy-providers.%s.override.dialer-proxy\n' "$NODES_PROVIDER_NAME"
   fi
-  generate_config
+  generate_config_and_reload
 }
 
 select_node_interactive() {
@@ -713,7 +713,7 @@ select_node_interactive() {
     warn "暂无节点，无法选择；已清除选择节点"
     SELECTED_NODE=""
     save_settings
-    generate_config
+    generate_config_and_reload
     return
   fi
   printf '请输入节点序号 [0-%s]：' "$count"
@@ -735,7 +735,7 @@ select_node_interactive() {
   if [ -n "${SELECTED_NODE:-}" ]; then
     printf '当前选择节点：%s\n' "$SELECTED_NODE"
   fi
-  generate_config
+  generate_config_and_reload
 }
 
 press_enter() {
@@ -953,7 +953,7 @@ add_nodes_provider_to_config() {
     ' "$config"
 
   NAME="$NODES_PROVIDER_NAME" "$yq" eval -i '
-    (.["proxy-groups"][] | select(.name == "手动切换" or .name == "自动选择" or .name == "全球代理" or .name == "Google" or .name == "Telegram" or .name == "流媒体" or .name == "DNS_Proxy" or .name == "OpenAI").use) += [strenv(NAME)]
+    (.["proxy-groups"][] | select(.name == "自动选择").use) += [strenv(NAME)]
   ' "$config"
 }
 
@@ -964,6 +964,24 @@ add_nodes_as_inline_proxies() {
   yq="$(yq_cmd)"
   tmp="$TMP_DIR/config.with-inline-nodes.yaml"
   "$yq" eval-all 'select(fileIndex == 0) as $cfg | select(fileIndex == 1) as $nodes | $cfg | .proxies = ($nodes.proxies // [])' "$config" "$nodes_file" > "$tmp"
+  mv -f "$tmp" "$config"
+}
+
+add_nodes_to_select_groups() {
+  local config="$1"
+  local nodes_file="$2"
+  local yq tmp
+  yq="$(yq_cmd)"
+  tmp="$TMP_DIR/config.with-select-nodes.yaml"
+  "$yq" eval-all '
+    select(fileIndex == 0) as $cfg |
+    select(fileIndex == 1) as $nodes |
+    ($nodes.proxies // [] | map(.name)) as $names |
+    $cfg |
+    (.["proxy-groups"][] | select(.type == "select").proxies) |=
+      ($names + ((. // []) | map(select(. as $p | ($names | contains([$p]) | not))))) |
+    (.["proxy-groups"][] | select(.type == "select").use) = []
+  ' "$config" "$nodes_file" > "$tmp"
   mv -f "$tmp" "$config"
 }
 
@@ -1030,7 +1048,7 @@ add_resolved_hosts_to_config() {
 
 apply_selected_node_to_config() {
   local config="$1"
-  local yq exists group
+  local yq exists group node_names
   [ -n "${SELECTED_NODE:-}" ] || return 0
   yq="$(yq_cmd)"
   exists="$(SELECTED="$SELECTED_NODE" "$yq" eval '[.proxies[]? | select(.name == strenv(SELECTED))] | length' "$NODES_FILE" 2>/dev/null || printf '0')"
@@ -1039,9 +1057,12 @@ apply_selected_node_to_config() {
     return 0
   fi
 
+  node_names="$("$yq" eval -o=json '[.proxies[]?.name]' "$NODES_FILE")"
+
   for group in 手动切换 全球代理 Google Telegram 流媒体 DNS_Proxy OpenAI; do
-    GROUP="$group" SELECTED="$SELECTED_NODE" "$yq" eval -i '
-      (.["proxy-groups"][] | select(.type == "select" and .name == strenv(GROUP)).proxies) |= ([strenv(SELECTED)] + ((. // []) | map(select(. != strenv(SELECTED)))))
+    GROUP="$group" SELECTED="$SELECTED_NODE" NODE_NAMES="$node_names" "$yq" eval -i '
+      (.["proxy-groups"][] | select(.type == "select" and .name == strenv(GROUP)).proxies) |=
+        ([strenv(SELECTED)] + ((. // []) | map(select(. as $p | ((strenv(NODE_NAMES) | fromjson) | contains([$p]) | not)))))
     ' "$config"
   done
 }
@@ -1061,6 +1082,7 @@ generate_config() {
     nodes_for_config="$(prepare_nodes_file_for_config)"
     add_nodes_as_inline_proxies "$tmp" "$nodes_for_config"
     add_nodes_provider_to_config "$tmp" "$nodes_for_config"
+    add_nodes_to_select_groups "$tmp" "$nodes_for_config"
     add_resolved_hosts_to_config "$tmp" "$nodes_for_config"
     apply_selected_node_to_config "$tmp"
   fi
@@ -1071,6 +1093,16 @@ generate_config() {
   "$yq" eval '.' "$tmp" >/dev/null
   mv -f "$tmp" "$CONFIG_FILE"
   ok "已生成配置：$CONFIG_FILE"
+}
+
+generate_config_and_reload() {
+  generate_config
+  if is_running; then
+    info "检测到 mihomo 正在运行，自动重启以应用新配置"
+    restart_service
+  else
+    info "mihomo 当前未运行；配置将在下次启动时生效"
+  fi
 }
 
 download_rules() {
@@ -1114,7 +1146,7 @@ add_rule_interactive() {
     RULE="$rule" "$yq" eval -i '.rules = ((.rules // []) + [strenv(RULE)])' "$RULES_FILE"
     ok "rule 已添加到末尾"
   fi
-  generate_config
+  generate_config_and_reload
 }
 
 remove_rule_interactive() {
@@ -1132,13 +1164,13 @@ remove_rule_interactive() {
   [ "$zero" -ge 0 ] || die "序号必须大于 0"
   IDX="$zero" "$yq" eval -i 'del(.rules[(strenv(IDX) | tonumber)])' "$RULES_FILE"
   ok "rule 已删除"
-  generate_config
+  generate_config_and_reload
 }
 
 reset_rules_interactive() {
   write_default_rules_file "$RULES_FILE"
   ok "rules 字段已恢复默认"
-  generate_config
+  generate_config_and_reload
 }
 
 rules_menu_loop() {
@@ -1512,7 +1544,35 @@ settings_interactive() {
   [ -n "$input" ] && IPV6="$input"
   save_settings
   ok "设置已保存"
-  generate_config
+  generate_config_and_reload
+}
+
+set_allow_lan() {
+  load_settings
+  case "${1:-}" in
+    true|false) ALLOW_LAN="$1" ;;
+    *) die "allow-lan 只能设置为 true 或 false" ;;
+  esac
+  save_settings
+  ok "allow-lan 已设置为 $ALLOW_LAN"
+  generate_config_and_reload
+}
+
+allow_lan_interactive() {
+  load_settings
+  local choice
+  printf '当前 allow-lan：%s\n' "$(color "$C_CYAN" "$ALLOW_LAN")"
+  printf '  1) 设置为 true（允许局域网访问 mixed-port）\n'
+  printf '  2) 设置为 false（仅本机访问）\n'
+  printf '  0) 返回\n'
+  printf '请选择操作：'
+  IFS= read -r choice
+  case "$choice" in
+    1|true|on|yes) set_allow_lan true ;;
+    2|false|off|no) set_allow_lan false ;;
+    0|b|back|q|quit) return 0 ;;
+    *) warn "无效选择：$choice" ;;
+  esac
 }
 
 show_paths() {
@@ -1540,7 +1600,8 @@ show_menu() {
   printf '  %s) 查看状态和路径\n' "$(color "$C_CYAN" "8")"
   printf '  %s) 启用代理环境变量\n' "$(color "$C_CYAN" "9")"
   printf ' %s) 取消代理环境变量\n' "$(color "$C_CYAN" "10")"
-  printf ' %s) 修改基础端口设置\n' "$(color "$C_CYAN" "11")"
+  printf ' %s) 设置 allow-lan\n' "$(color "$C_CYAN" "11")"
+  printf ' %s) 修改基础端口设置\n' "$(color "$C_CYAN" "12")"
   cat <<'EOF'
   0) 退出
 ===========================================
@@ -1566,7 +1627,8 @@ menu_loop() {
       8) status_service ;;
       9) enable_proxy_env ;;
       10) disable_proxy_env ;;
-      11) settings_interactive ;;
+      11) allow_lan_interactive ;;
+      12) settings_interactive ;;
       0|q|quit|exit) return 0 ;;
       *) warn "无效选择：$choice" ;;
     esac
@@ -1592,6 +1654,9 @@ usage() {
   $SCRIPT_PATH stop            停止
   $SCRIPT_PATH restart         重启
   $SCRIPT_PATH status          查看状态
+  $SCRIPT_PATH allow-lan       交互式设置 allow-lan
+  $SCRIPT_PATH allow-lan-on    设置 allow-lan=true
+  $SCRIPT_PATH allow-lan-off   设置 allow-lan=false
   $SCRIPT_PATH env             打印 export 命令
   source $SCRIPT_PATH env-on   启用当前 shell 代理环境变量
   source $SCRIPT_PATH env-off  取消当前 shell 代理环境变量
@@ -1625,6 +1690,9 @@ main() {
     stop) stop_service ;;
     restart) restart_service ;;
     status) status_service ;;
+    allow-lan) allow_lan_interactive ;;
+    allow-lan-on|lan-on) set_allow_lan true ;;
+    allow-lan-off|lan-off) set_allow_lan false ;;
     env) print_exports ;;
     env-on|proxy-on|on) enable_proxy_env ;;
     env-off|proxy-off|off) disable_proxy_env ;;
